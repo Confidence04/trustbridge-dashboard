@@ -33,6 +33,37 @@ export interface DatabasePoolConfig {
 }
 
 /**
+ * Upper bounds for DATABASE_URL pool parameters (documented in docs/ENVIRONMENT.md).
+ * - connection_limit: Postgres ships with max_connections=100; a single app
+ *   instance asking for more would starve every other client.
+ * - pool_timeout: seconds Prisma waits for a free connection.
+ * - idle_in_transaction_session_timeout: milliseconds, capped at 24h.
+ */
+export const DATABASE_POOL_LIMITS = {
+  connection_limit: { min: 1, max: 100 },
+  pool_timeout: { min: 0, max: 300 },
+  idle_in_transaction_session_timeout: { min: 0, max: 86_400_000 },
+} as const;
+
+/**
+ * Strictly parses a base-10 integer pool parameter. Unlike `parseInt`, values
+ * such as "5.5", "10abc", "1e3" or "" are rejected instead of truncated.
+ */
+function parsePoolInt(
+  name: keyof typeof DATABASE_POOL_LIMITS,
+  raw: string,
+  kind: string,
+): number {
+  const { min, max } = DATABASE_POOL_LIMITS[name];
+  const trimmed = raw.trim();
+  const parsed = /^-?\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(`${name} must be ${kind} between ${min} and ${max}`);
+  }
+  return parsed;
+}
+
+/**
  * Parses and validates PostgreSQL connection pool and PgBouncer parameters from DATABASE_URL.
  */
 export function parseDatabasePoolConfig(urlStr: string): DatabasePoolConfig {
@@ -44,29 +75,21 @@ export function parseDatabasePoolConfig(urlStr: string): DatabasePoolConfig {
 
     const connectionLimitStr = params.get("connection_limit");
     if (connectionLimitStr !== null) {
-      const parsed = parseInt(connectionLimitStr, 10);
-      if (isNaN(parsed) || parsed < 1) {
-        throw new Error("connection_limit must be a positive integer");
-      }
-      config.connectionLimit = parsed;
+      config.connectionLimit = parsePoolInt("connection_limit", connectionLimitStr, "a positive integer");
     }
 
     const poolTimeoutStr = params.get("pool_timeout");
     if (poolTimeoutStr !== null) {
-      const parsed = parseInt(poolTimeoutStr, 10);
-      if (isNaN(parsed) || parsed < 0) {
-        throw new Error("pool_timeout must be a non-negative integer");
-      }
-      config.poolTimeout = parsed;
+      config.poolTimeout = parsePoolInt("pool_timeout", poolTimeoutStr, "a non-negative integer");
     }
 
     const idleTimeoutStr = params.get("idle_in_transaction_session_timeout");
     if (idleTimeoutStr !== null) {
-      const parsed = parseInt(idleTimeoutStr, 10);
-      if (isNaN(parsed) || parsed < 0) {
-        throw new Error("idle_in_transaction_session_timeout must be a non-negative integer");
-      }
-      config.idleInTransactionSessionTimeout = parsed;
+      config.idleInTransactionSessionTimeout = parsePoolInt(
+        "idle_in_transaction_session_timeout",
+        idleTimeoutStr,
+        "a non-negative integer",
+      );
     }
 
     const pgbouncerStr = params.get("pgbouncer");

@@ -10,6 +10,7 @@ import {
   hasScope,
   insufficientScopeResponse,
 } from "@/lib/api-key-auth";
+import { canAccessExportRoute } from "@/lib/api-key-scopes";
 import { assertSameOrigin } from "@/lib/csrf";
 import { prisma } from "@/lib/prisma";
 import { computeReadiness } from "@/lib/readiness";
@@ -110,7 +111,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    if (!hasScope(apiKeyAuth.scopes, "export:read")) {
+    if (!canAccessExportRoute(apiKeyAuth.scopes, "treasury/export")) {
       return insufficientScopeResponse("export:read");
     }
 
@@ -215,7 +216,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (!hasScope(apiKeyAuth.scopes, "export:read")) {
+    if (!canAccessExportRoute(apiKeyAuth.scopes, "treasury/export")) {
       return insufficientScopeResponse("export:read");
     }
 
@@ -295,26 +296,18 @@ export async function POST(request: NextRequest) {
       actorId,
       actorLogin,
       metadata: {
-        format,
+        totalContributors,
+        offset,
+        limit,
         snapshotAt: body.snapshotAt ?? null,
-        reason: staleGuard.reason ?? "stale_export",
-        staleCount: staleGuard.staleCount,
-        totalCount: staleGuard.totalCount,
       },
     });
 
     return NextResponse.json(
       {
-        error:
-          staleGuard.error ??
-          staleGuard.warning ??
-          "Export blocked due to stale data",
-        reason: staleGuard.reason ?? "stale_export",
-        stale: staleGuard.stale,
+        error: "Export blocked: treasury snapshot is stale",
+        reason: staleGuard.reason,
         staleCount: staleGuard.staleCount,
-        totalCount: staleGuard.totalCount,
-        stalePercent: staleGuard.stalePercent,
-        warning: staleGuard.warning,
       },
       { status: 409 }
     );
@@ -330,48 +323,46 @@ export async function POST(request: NextRequest) {
     actorId,
     actorLogin,
     metadata: {
+      format,
       totalContributors,
       readyCount,
       notReadyCount,
-      format,
       offset,
       limit,
     },
   });
 
   if (format === "csv") {
-    const headers = [
-      "github_username",
-      "stellar_address",
-      "readiness",
-      "funded",
-      "trustline_ready",
-      "trustline_authorized",
-      "xlm_balance",
-      "spendable_xlm_balance",
-      "last_checked_at",
-    ];
-
-    const rows = contributors.map((c) => [
-      c.githubUsername,
-      c.stellarAddress,
-      c.readiness,
-      c.funded,
-      c.trustlineReady,
-      c.trustlineAuthorized,
-      c.xlmBalance,
-      c.spendableXlmBalance,
-      c.lastCheckedAt ?? "",
-    ]);
-
-    const csv = buildCsv(headers, rows);
+    const csv = buildCsv(
+      [
+        "githubUsername",
+        "stellarAddress",
+        "readiness",
+        "funded",
+        "trustlineReady",
+        "trustlineAuthorized",
+        "xlmBalance",
+        "spendableXlmBalance",
+        "lastCheckedAt",
+      ],
+      contributors.map((c) => [
+        c.githubUsername,
+        c.stellarAddress,
+        c.readiness,
+        String(c.funded),
+        String(c.trustlineReady),
+        String(c.trustlineAuthorized),
+        c.xlmBalance,
+        c.spendableXlmBalance,
+        c.lastCheckedAt ?? "",
+      ])
+    );
 
     return new NextResponse(csv, {
       status: 200,
       headers: {
-        "Content-Type": "text/csv;charset=utf-8",
+        "Content-Type": "text/csv; charset=utf-8",
         "Content-Disposition": `attachment; filename="${buildCsvFilename("treasury-export")}"`,
-        "Cache-Control": "no-store",
       },
     });
   }
@@ -383,8 +374,7 @@ export async function POST(request: NextRequest) {
     nextOffset: number | null;
   } = {
     exportedAt: new Date().toISOString(),
-    exportedBy:
-      session?.user.email ?? session?.user.githubUsername ?? actorLogin ?? "",
+    exportedBy: actorLogin ?? "",
     totalContributors,
     readyCount,
     notReadyCount,

@@ -8,6 +8,7 @@ import {
   hasScope,
   insufficientScopeResponse,
 } from "@/lib/api-key-auth";
+import { canAccessExportRoute } from "@/lib/api-key-scopes";
 import { recordAuditLog } from "@/lib/audit";
 import {
   getContributors,
@@ -70,6 +71,10 @@ export async function GET(request: NextRequest) {
           ),
         }
       );
+    }
+
+    if (!canAccessExportRoute(apiKeyAuth.scopes, "contributors/export/csv")) {
+      return insufficientScopeResponse("export:read");
     }
 
     if (!hasScope(apiKeyAuth.scopes, "export:read")) {

@@ -2,7 +2,11 @@ import { getServerSession } from "next-auth";
 import { NextResponse } from "next/server";
 
 import { authOptions } from "@/lib/auth";
-import { isMaintainer, listRegistrationConflicts } from "@/lib/maintainers";
+import {
+  getMaintainerContext,
+  isMaintainer,
+  listRegistrationConflicts,
+} from "@/lib/maintainers";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -19,7 +23,10 @@ export async function GET() {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
-  const maintainerOrgId = session.user.maintainerOrgId;
+  // Always scope to an org: a session without maintainerOrgId falls back to
+  // "default" (same as other maintainer routes) instead of an unscoped query
+  // that would return every org's conflicts.
+  const { maintainerOrgId } = getMaintainerContext(session);
   const conflicts = await listRegistrationConflicts({ maintainerOrgId });
 
   return NextResponse.json({ conflicts });

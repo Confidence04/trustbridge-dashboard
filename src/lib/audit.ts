@@ -253,97 +253,93 @@ export async function recordAuditLogStrict(
   });
 }
 
-/** Read the most recent audit log entries, newest first. */
-export async function getRecentAuditLog(limit = 50): Promise<AuditLogEntry[]> {
-  const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 200);
-  const rows = await prisma.auditLog.findMany({
-    orderBy: { createdAt: "desc" },
-    take: safeLimit,
-  });
+/**
+ * Stable error raised by audit export/page helpers so callers (and tests) can
+ * branch on a documented `code` instead of parsing messages.
+ */
+export class AuditExportError extends Error {
+  readonly code: AuditExportErrorCode;
 
-  return rows.map(toAuditLogEntry);
+  constructor(code: AuditExportErrorCode, message?: string) {
+    super(message ?? DEFAULT_AUDIT_EXPORT_MESSAGES[code]);
+    this.name = "AuditExportError";
+    this.code = code;
+  }
 }
 
-/** Default page size for paginated audit exports. */
-export const AUDIT_EXPORT_DEFAULT_PAGE_SIZE = 500;
+export type AuditExportErrorCode =
+  | "INVALID_CURSOR"
+  | "PAGE_SIZE_OUT_OF_RANGE"
+  | "ORG_SCOPE_REQUIRED";
 
-/** Hard cap on a single export page so large orgs cannot request unbounded rows. */
-export const AUDIT_EXPORT_MAX_PAGE_SIZE = 1000;
+const DEFAULT_AUDIT_EXPORT_MESSAGES: Record<AuditExportErrorCode, string> = {
+  INVALID_CURSOR: "Invalid audit log cursor",
+  PAGE_SIZE_OUT_OF_RANGE: "Audit log page size is out of range",
+  ORG_SCOPE_REQUIRED: "Audit log queries must be scoped to an organization",
+};
 
-/** Stable reason codes surfaced by {@link getAuditLogPage} on failure. */
-export type AuditExportReasonCode =
-  | "invalid_cursor"
-  | "invalid_page_size";
+export const AUDIT_LOG_PAGE_MIN = 1;
+export const AUDIT_LOG_PAGE_MAX = 100;
+export const AUDIT_LOG_PAGE_DEFAULT = 25;
+
+export interface GetAuditLogPageInput {
+  organizationId: string;
+  cursor?: string | null;
+  limit?: number | null;
+}
 
 export interface AuditLogPage {
   entries: AuditLogEntry[];
-  /** Cursor to pass as `cursor` for the next page, or `null` when exhausted. */
   nextCursor: string | null;
-  /** Number of rows returned in this page. */
-  count: number;
 }
 
 /**
- * Thrown by {@link getAuditLogPage} for malformed pagination input.
+ * Fetch a single org-scoped page of audit log entries.
  *
- * Carries a stable `reasonCode` so the API route can map it to a documented
- * 400 response without leaking internals.
+ * Rejects malformed cursors and out-of-range page sizes with a stable
+ * {@link AuditExportError} so the API route can map them to 400 responses
+ * without leaking internals. Always filters by `organizationId` so records
+ * from another organization can never be returned.
  */
-export class AuditExportError extends Error {
-  readonly reasonCode: AuditExportReasonCode;
-
-  constructor(reasonCode: AuditExportReasonCode, message: string) {
-    super(message);
-    this.name = "AuditExportError";
-    this.reasonCode = reasonCode;
-  }
-}
-
-function normalizePageSize(pageSize?: number | null): number {
-  if (pageSize === undefined || pageSize === null) {
-    return AUDIT_EXPORT_DEFAULT_PAGE_SIZE;
-  }
-  if (!Number.isFinite(pageSize) || !Number.isInteger(pageSize) || pageSize < 1) {
-    throw new AuditExportError(
-      "invalid_page_size",
-      "pageSize must be a positive integer",
-    );
-  }
-  return Math.min(pageSize, AUDIT_EXPORT_MAX_PAGE_SIZE);
-}
-
-/**
- * Read a single page of audit log entries, newest first, using cursor
- * pagination so large orgs can stream exports in bounded chunks instead of
- * loading the full history (which times out on Wave compliance exports).
- *
- * Pass the returned `nextCursor` back as `cursor` to fetch the next page.
- * A `null` `nextCursor` means the export is exhausted. Malformed pagination
- * input throws {@link AuditExportError} with a stable reason code.
- */
-export async function getAuditLogPage(options: {
-  cursor?: string | null;
-  pageSize?: number | null;
-} = {}): Promise<AuditLogPage> {
-  const take = normalizePageSize(options.pageSize);
-  const cursor = options.cursor ?? null;
-
-  if (cursor !== null && (typeof cursor !== "string" || cursor.length === 0)) {
-    throw new AuditExportError("invalid_cursor", "cursor must be a non-empty id");
+export async function getAuditLogPage(
+  input: GetAuditLogPageInput,
+): Promise<AuditLogPage> {
+  const organizationId = input.organizationId?.trim();
+  if (!organizationId) {
+    throw new AuditExportError("ORG_SCOPE_REQUIRED");
   }
 
-  // Fetch one extra row to detect whether another page exists without a
-  // second round-trip.
+  const limit = input.limit ?? AUDIT_LOG_PAGE_DEFAULT;
+  if (
+    !Number.isInteger(limit) ||
+    limit < AUDIT_LOG_PAGE_MIN ||
+    limit > AUDIT_LOG_PAGE_MAX
+  ) {
+    throw new AuditExportError("PAGE_SIZE_OUT_OF_RANGE");
+  }
+
+  const cursor = input.cursor ?? null;
+  if (cursor !== null && !isValidAuditCursor(cursor)) {
+    throw new AuditExportError("INVALID_CURSOR");
+  }
+
   const rows = await prisma.auditLog.findMany({
-    orderBy: { createdAt: "desc" },
-    take: take + 1,
+    where: { organizationId },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    take: limit + 1,
     ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
   });
 
-  const hasMore = rows.length > take;
-  const pageRows = hasMore ? rows.slice(0, take) : rows;
-  const entries = pageRows.map(toAuditLogEntry);
+  const hasMore = rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
   const nextCursor = hasMore ? pageRows[pageRows.length - 1]?.id ?? null : null;
 
-  return { entries, nextCursor, count: entries.length };
+  return {
+    entries: pageRows.map(toAuditLogEntry),
+    nextCursor,
+  };
+}
+
+function isValidAuditCursor(cursor: string): boolean {
+  return /^[A-Za-z0-9_-]{1,64}$/.test(cursor);
 }

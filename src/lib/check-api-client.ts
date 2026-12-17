@@ -200,39 +200,45 @@ function sleep(ms: number, signal?: AbortSignal): Promise<"slept" | "aborted"> {
  */
 function isRetryable(outcome: CheckOutcome): boolean {
   switch (outcome.kind) {
-    case "aborted":
-    case "budget_exhausted":
-      return false;
-    case "schema_error":
-      return false;
     case "timeout":
     case "network_error":
     case "circuit_open":
       return true;
+    case "rate_limited":
+      return (
+        outcome.retryAfterSeconds === null ||
+        outcome.retryAfterSeconds * 1000 <= CHECK_MAX_DELAY_MS
+      );
     case "error":
       return outcome.status >= 500;
-    case "rate_limited":
-      return true;
     default:
       return false;
   }
 }
 
 /**
- * Read and validate a successful `/api/check` body. Fails closed on empty,
- * oversized, malformed, or unsupported-major payloads with stable reason
- * codes so callers never silently accept an incompatible shape.
+ * Read a response body while enforcing `CHECK_MAX_PAYLOAD_BYTES`. Returns a
+ * discriminated result so callers can emit the stable `payload_too_large` or
+ * `malformed_payload` reason codes without throwing.
  */
-async function readCheckPayload(
+async function readBoundedBody(
   response: Response
-): Promise<CheckOutcome> {
-  const declaredLength = Number(response.headers.get("Content-Length"));
-  if (Number.isFinite(declaredLength) && declaredLength > CHECK_MAX_PAYLOAD_BYTES) {
-    return {
-      kind: "schema_error",
-      reason: CHECK_REASON_PAYLOAD_TOO_LARGE,
-      errors: ["Check response exceeded the maximum accepted size."],
-    };
+): Promise<
+  | { ok: true; text: string }
+  | { ok: false; reason: string; errors: string[] }
+> {
+  const declared = response.headers.get("Content-Length");
+  if (declared !== null) {
+    const declaredBytes = Number(declared);
+    if (Number.isFinite(declaredBytes) && declaredBytes > CHECK_MAX_PAYLOAD_BYTES) {
+      return {
+        ok: false,
+        reason: CHECK_REASON_PAYLOAD_TOO_LARGE,
+        errors: [
+          `Check response exceeded ${CHECK_MAX_PAYLOAD_BYTES} bytes (declared ${declaredBytes}).`,
+        ],
+      };
+    }
   }
 
   let text: string;
@@ -240,255 +246,198 @@ async function readCheckPayload(
     text = await response.text();
   } catch {
     return {
-      kind: "schema_error",
+      ok: false,
       reason: CHECK_REASON_MALFORMED_PAYLOAD,
-      errors: ["Check response could not be read."],
+      errors: ["Check response body could not be read."],
     };
   }
 
-  if (text.length === 0) {
+  const byteLength =
+    typeof TextEncoder !== "undefined"
+      ? new TextEncoder().encode(text).length
+      : text.length;
+  if (byteLength > CHECK_MAX_PAYLOAD_BYTES) {
     return {
-      kind: "schema_error",
-      reason: CHECK_REASON_MALFORMED_PAYLOAD,
-      errors: ["Check response was empty."],
-    };
-  }
-
-  if (text.length > CHECK_MAX_PAYLOAD_BYTES) {
-    return {
-      kind: "schema_error",
+      ok: false,
       reason: CHECK_REASON_PAYLOAD_TOO_LARGE,
-      errors: ["Check response exceeded the maximum accepted size."],
+      errors: [
+        `Check response exceeded ${CHECK_MAX_PAYLOAD_BYTES} bytes (received ${byteLength}).`,
+      ],
+    };
+  }
+
+  if (text.trim().length === 0) {
+    return {
+      ok: false,
+      reason: CHECK_REASON_MALFORMED_PAYLOAD,
+      errors: ["Check response body was empty."],
+    };
+  }
+
+  return { ok: true, text };
+}
+
+/**
+ * Parse a successful `/api/check` body, enforcing the payload size budget,
+ * JSON well-formedness, and schema-version negotiation. Returns either the
+ * parsed `HorizonCheckResult` or a `schema_error` outcome carrying the stable
+ * `CHECK_REASON_*` code.
+ */
+async function parseCheckPayload(
+  response: Response
+): Promise<
+  | { ok: true; result: HorizonCheckResult }
+  | { ok: false; outcome: Extract<CheckOutcome, { kind: "schema_error" }> }
+> {
+  const body = await readBoundedBody(response);
+  if (!body.ok) {
+    return {
+      ok: false,
+      outcome: { kind: "schema_error", reason: body.reason, errors: body.errors },
     };
   }
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(body.text);
   } catch {
     return {
-      kind: "schema_error",
-      reason: CHECK_REASON_MALFORMED_PAYLOAD,
-      errors: ["Check response was not valid JSON."],
-    };
-  }
-
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    return {
-      kind: "schema_error",
-      reason: CHECK_REASON_MALFORMED_PAYLOAD,
-      errors: ["Check response was not a JSON object."],
-    };
-  }
-
-  const payload = parsed as HorizonCheckResult & { schema_version?: unknown };
-
-  if (!isSupportedSchemaVersion(payload.schema_version)) {
-    return {
-      kind: "schema_error",
-      reason: CHECK_REASON_UNSUPPORTED_SCHEMA_VERSION,
-      errors: [
-        `Unsupported check response schema version: ${String(
-          payload.schema_version
-        )}. Supported majors: ${SUPPORTED_CHECK_SCHEMA_MAJORS.join(", ")}.`,
-      ],
-    };
-  }
-
-  if (isTransientHorizonError(payload.errors)) {
-    return { kind: "circuit_open", errors: payload.errors };
-  }
-
-  return { kind: "ok", result: payload };
-}
-
-/**
- * Perform a single attempt against `/api/check`. Never throws — all failure
- * modes are represented as outcomes. A caller abort wins over the internal
- * timeout so cancellation is never mislabelled as a slow Horizon request.
- * The per-attempt timeout is capped by the remaining shared budget.
- */
-async function attemptCheck(
-  address: string,
-  options: {
-    assetCode?: string;
-    assetIssuer?: string;
-    signal?: AbortSignal;
-    budget: TimeoutBudget;
-  },
-  idempotencyKey: string
-): Promise<CheckOutcome> {
-  if (options.signal?.aborted) return { kind: "aborted" };
-
-  const slice = options.budget.sliceMs();
-  if (slice === null) return { kind: "budget_exhausted" };
-  const timeoutMs = Math.min(CHECK_TIMEOUT_MS, slice);
-
-  const controller = new AbortController();
-  const relayAbort = () => controller.abort();
-  options.signal?.addEventListener("abort", relayAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    const response = await fetch("/api/check", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Idempotency-Key": idempotencyKey,
+      ok: false,
+      outcome: {
+        kind: "schema_error",
+        reason: CHECK_REASON_MALFORMED_PAYLOAD,
+        errors: ["Check response was not valid JSON."],
       },
-      body: JSON.stringify({
-        address,
-        asset_code: options.assetCode,
-        asset_issuer: options.assetIssuer,
-      }),
-      signal: controller.signal,
-    });
-
-    if (options.signal?.aborted) return { kind: "aborted" };
-
-    if (response.status === 429) {
-      const body = (await response.json().catch(() => ({}))) as {
-        errors?: string[];
-      };
-      return {
-        kind: "rate_limited",
-        retryAfterSeconds: parseRetryAfter(response),
-        errors: body.errors ?? ["Rate limit exceeded. Please try again later."],
-      };
-    }
-
-    if (!response.ok) {
-      const body = (await response.json().catch(() => ({}))) as {
-        errors?: string[];
-      };
-      return {
-        kind: "error",
-        status: response.status,
-        errors: body.errors ?? ["Failed to check address"],
-      };
-    }
-
-    return await readCheckPayload(response);
-  } catch (error) {
-    if (options.signal?.aborted) return { kind: "aborted" };
-    if (error instanceof DOMException && error.name === "AbortError") {
-      return { kind: "timeout" };
-    }
-    // A same-shaped abort can also surface as a plain Error in some
-    // environments (e.g. jsdom/node-fetch polyfills) rather than a
-    // DOMException — treat any "aborted"-named error the same way.
-    if (error instanceof Error && error.name === "AbortError") {
-      return { kind: "timeout" };
-    }
-    return { kind: "network_error" };
-  } finally {
-    clearTimeout(timer);
-    options.signal?.removeEventListener("abort", relayAbort);
+    };
   }
+
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      outcome: {
+        kind: "schema_error",
+        reason: CHECK_REASON_MALFORMED_PAYLOAD,
+        errors: ["Check response was not a JSON object."],
+      },
+    };
+  }
+
+  const record = parsed as Record<string, unknown>;
+  if (!isSupportedSchemaVersion(record.schema_version)) {
+    return {
+      ok: false,
+      outcome: {
+        kind: "schema_error",
+        reason: CHECK_REASON_UNSUPPORTED_SCHEMA_VERSION,
+        errors: [
+          `Unsupported check schema version: ${String(record.schema_version)}.`,
+        ],
+      },
+    };
+  }
+
+  return { ok: true, result: record as unknown as HorizonCheckResult };
+}
+
+export interface CheckAddressOptions {
+  signal?: AbortSignal;
+  budget?: TimeoutBudget;
+  fetchImpl?: typeof fetch;
 }
 
 /**
- * Run a check against `/api/check`, retrying transient failures within the
- * shared timeout budget. When no budget is supplied a fresh one is created
- * from `ACTION_LOOKUP_BUDGET_MS`, so a standalone check still respects the
- * same UX SLA as the combined Wave registration flow.
+ * Call `POST /api/check` for a single address, normalizing the response into a
+ * `CheckOutcome`. Retries transient failures up to `CHECK_MAX_ATTEMPTS`.
  */
 export async function checkAddress(
   address: string,
-  options: {
-    assetCode?: string;
-    assetIssuer?: string;
-    signal?: AbortSignal;
-    budget?: TimeoutBudget;
-  } = {}
+  options: CheckAddressOptions = {}
 ): Promise<CheckOutcome> {
+  const { signal, fetchImpl = fetch } = options;
   const budget = options.budget ?? createTimeoutBudget(ACTION_LOOKUP_BUDGET_MS);
   const idempotencyKey = createIdempotencyKey();
 
   let lastOutcome: CheckOutcome = { kind: "network_error" };
 
-  for (let attempt = 0; attempt < CHECK_MAX_ATTEMPTS; attempt++) {
-    if (options.signal?.aborted) return { kind: "aborted" };
-    if (budget.isExhausted()) return { kind: "budget_exhausted" };
+  for (let attempt = 1; attempt <= CHECK_MAX_ATTEMPTS; attempt += 1) {
+    if (signal?.aborted) return { kind: "aborted" };
 
-    const outcome = await attemptCheck(
-      address,
-      { ...options, budget },
-      idempotencyKey
-    );
+    const remaining = budget.remainingMs();
+    if (remaining <= 0) return { kind: "budget_exhausted" };
+
+    const timeoutMs = Math.min(CHECK_TIMEOUT_MS, remaining);
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    let outcome: CheckOutcome;
+    try {
+      const response = await fetchImpl("/api/check", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": idempotencyKey,
+        },
+        body: JSON.stringify({ address }),
+        signal: controller.signal,
+      });
+
+      if (response.status === 429) {
+        outcome = {
+          kind: "rate_limited",
+          retryAfterSeconds: parseRetryAfter(response),
+          errors: ["Rate limited by check API."],
+        };
+      } else if (!response.ok) {
+        outcome = {
+          kind: "error",
+          status: response.status,
+          errors: [`Check API returned HTTP ${response.status}.`],
+        };
+      } else {
+        const parsed = await parseCheckPayload(response);
+        if (!parsed.ok) {
+          outcome = parsed.outcome;
+        } else if (isTransientHorizonError(parsed.result.errors)) {
+          outcome = {
+            kind: "circuit_open",
+            errors: parsed.result.errors ?? [],
+          };
+        } else {
+          outcome = { kind: "ok", result: parsed.result };
+        }
+      }
+    } catch (error) {
+      if (signal?.aborted) {
+        outcome = { kind: "aborted" };
+      } else if (
+        error instanceof DOMException &&
+        error.name === "AbortError"
+      ) {
+        outcome = { kind: "timeout" };
+      } else {
+        outcome = { kind: "network_error" };
+      }
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    }
+
     lastOutcome = outcome;
 
-    if (outcome.kind === "ok" || outcome.kind === "aborted") return outcome;
-    if (outcome.kind === "budget_exhausted") return outcome;
-    if (!isRetryable(outcome)) return outcome;
-    if (attempt === CHECK_MAX_ATTEMPTS - 1) return outcome;
+    if (outcome.kind === "ok" || outcome.kind === "aborted") {
+      return outcome;
+    }
 
-    const jitteredBackoff = computeJitteredDelay(attempt + 1, {
-      delayMs: CHECK_RETRY_BASE_MS,
-      backoffFactor: 2,
-      maxDelayMs: CHECK_MAX_DELAY_MS,
-      jitter: true,
-    });
-    const retryAfterMs =
-      outcome.kind === "rate_limited" && outcome.retryAfterSeconds !== null
-        ? Math.min(outcome.retryAfterSeconds * 1000, CHECK_MAX_DELAY_MS)
-        : 0;
-    const backoff = Math.max(jitteredBackoff, retryAfterMs);
-    if (budget.remainingMs() <= backoff) return outcome;
+    if (!isRetryable(outcome) || attempt === CHECK_MAX_ATTEMPTS) {
+      return outcome;
+    }
 
-    const slept = await sleep(backoff, options.signal);
+    const delay = computeJitteredDelay(CHECK_RETRY_BASE_MS, attempt);
+    const slept = await sleep(delay, signal);
     if (slept === "aborted") return { kind: "aborted" };
   }
 
   return lastOutcome;
-}
-
-/**
- * Human-readable, actionable message for a `CheckOutcome`. UI code should
- * render this instead of re-deriving copy per outcome kind, so degraded
- * states (circuit open, timeout, network failure) stay consistent.
- *
- * Copy rules:
- * - `rate_limited`: surface the server-provided wait when present, so the
- *   operator knows exactly how long to pause. Otherwise encourage a brief
- *   retry.
- * - `circuit_open`: use "Stellar services" (not "Horizon") so the message is
- *   still accurate when the breaker protects a different upstream in future.
- * - `network_error`: ask the contributor to check their connection first;
- *   avoids blaming server-side when the client is offline.
- */
-export function describeCheckOutcome(outcome: CheckOutcome): string {
-  switch (outcome.kind) {
-    case "ok":
-      return "Check completed.";
-    case "rate_limited":
-      if (outcome.retryAfterSeconds !== null) {
-        return `Too many requests. Please retry in ${outcome.retryAfterSeconds}s.`;
-      }
-      return "Too many requests. Please try again shortly.";
-    case "circuit_open":
-      return "Stellar services are temporarily unavailable. Please try again in a moment.";
-    case "timeout":
-      return "The check timed out. Please try again.";
-    case "aborted":
-      return "Check cancelled.";
-    case "network_error":
-      return "Network error while checking the address. Please check your connection and retry.";
-    case "error":
-      return outcome.errors[0] ?? "Failed to check address.";
-    default:
-      return "Failed to check address.";
-  }
-}
-
-/**
- * Backwards-compatible name for {@link checkAddress} (used by AddressInput
- * and its tests). Same retry/backoff and idempotency behaviour; accepts an
- * optional AbortSignal and timeout budget.
- */
-export function checkAddressViaApi(
-  address: string,
-  options: Parameters<typeof checkAddress>[1] = {}
-): Promise<CheckOutcome> {
-  return checkAddress(address, options);
 }

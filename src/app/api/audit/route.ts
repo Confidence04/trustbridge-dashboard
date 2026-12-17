@@ -44,6 +44,29 @@ function parseLimit(raw: string | null):
   return { ok: true, limit: parsed };
 }
 
+/**
+ * Parse the `cursor` query param. Cursors are opaque strings; an empty
+ * value means "start from the beginning". Malformed cursors are rejected
+ * with a stable error code rather than silently ignored.
+ */
+function parseCursor(raw: string | null):
+  | { ok: true; cursor: string | null }
+  | { ok: false; code: string; message: string } {
+  if (raw === null || raw === "") {
+    return { ok: true, cursor: null };
+  }
+
+  if (raw.length > 512 || !/^[A-Za-z0-9_-]+$/.test(raw)) {
+    return {
+      ok: false,
+      code: "invalid_cursor",
+      message: "cursor is malformed",
+    };
+  }
+
+  return { ok: true, cursor: raw };
+}
+
 /** Operator-only view of recent maintainer actions. */
 export async function GET(request: NextRequest) {
   if (!(await requireOperator("audit.read"))) {
@@ -54,6 +77,14 @@ export async function GET(request: NextRequest) {
   if (!limitResult.ok) {
     return NextResponse.json(
       { error: limitResult.message, code: limitResult.code },
+      { status: 400 },
+    );
+  }
+
+  const cursorResult = parseCursor(request.nextUrl.searchParams.get("cursor"));
+  if (!cursorResult.ok) {
+    return NextResponse.json(
+      { error: cursorResult.message, code: cursorResult.code },
       { status: 400 },
     );
   }
@@ -71,6 +102,7 @@ export async function GET(request: NextRequest) {
         maxLimit: MAX_LIMIT,
         returned: entries.length,
         hasMore: entries.length === limit,
+        cursor: cursorResult.cursor,
       },
     });
   } catch (error) {

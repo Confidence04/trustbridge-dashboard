@@ -38,6 +38,29 @@ export type CheckSchemaReasonCode =
 export const MAX_CHECK_PAYLOAD_BYTES = 64 * 1024;
 
 /**
+ * Parse the major component of a schema version string (e.g. "1.0" -> 1).
+ * Returns null when the version is missing or not a well-formed
+ * `<major>.<minor>` string so callers can fail closed with a stable reason
+ * code instead of silently accepting an unknown payload.
+ */
+export function parseSchemaMajor(version: unknown): number | null {
+  if (typeof version !== "string") return null;
+  const match = /^(\d+)\.(\d+)$/.exec(version.trim());
+  if (!match) return null;
+  const major = Number.parseInt(match[1], 10);
+  return Number.isFinite(major) ? major : null;
+}
+
+/**
+ * Whether a schema version string is compatible with this client. Only the
+ * supported major is accepted; minor bumps remain backward-compatible.
+ */
+export function isSupportedSchemaVersion(version: unknown): boolean {
+  const major = parseSchemaMajor(version);
+  return major !== null && major === SUPPORTED_CHECK_SCHEMA_MAJOR;
+}
+
+/**
  * Shared circuit breakers guarding outbound Stellar calls. A single breaker
  * per upstream keeps state consistent across requests so a Horizon or Soroban
  * outage trips once and short-circuits subsequent calls instead of cascading.

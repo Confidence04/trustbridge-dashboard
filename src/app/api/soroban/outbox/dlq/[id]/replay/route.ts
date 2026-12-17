@@ -1,7 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 
 import { requireMaintainerSession } from "@/lib/api-auth";
-import { recordAuditLog } from "@/lib/audit";
+import { recordDlqReplayAudit } from "@/lib/audit";
 import { assertSameOrigin } from "@/lib/csrf";
 import { isFeatureEnabled } from "@/lib/feature-flags";
 import {
@@ -47,13 +47,13 @@ export async function POST(request: NextRequest, { params }: RouteContext) {
       );
     }
 
-    await recordAuditLog({
-      action: "soroban.outbox.replayed",
+    await recordDlqReplayAudit({
       actorId: session.user.id,
       actorLogin: session.user.githubUsername ?? null,
-      targetId: item.id,
-      targetLabel: `${item.action} (${item.id})`,
-      metadata: { action: item.action, previousAttempts: item.previousAttempts },
+      orgId: maintainerOrgId,
+      entryId: item.id,
+      action: item.action,
+      previousAttempts: item.previousAttempts,
     });
 
     const result = await processSorobanOutbox({

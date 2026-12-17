@@ -289,109 +289,104 @@ export function finalizeBatchProgress(
 
 /**
  * Validate a persisted progress snapshot (e.g. loaded from storage after a
- * reconnect). Returns a clear, stable error for malformed input.
+ * reconnect). Returns a clear error for malformed payloads so corrupt
+ * progress events fail loudly instead of silently resetting to zero.
  */
 export function parseBatchProgress(raw: unknown): BatchVerificationProgress {
-  if (typeof raw !== 'object' || raw === null) {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new Error('Invalid batch progress: expected an object');
   }
 
-  const candidate = raw as Partial<BatchVerificationProgress>;
+  const value = raw as Record<string, unknown>;
 
-  if (typeof candidate.jobId !== 'string' || candidate.jobId.length === 0) {
-    throw new Error('Invalid batch progress: missing jobId');
-  }
-  if (typeof candidate.total !== 'number' || candidate.total < 0) {
-    throw new Error('Invalid batch progress: invalid total');
-  }
-  if (!Array.isArray(candidate.results)) {
-    throw new Error('Invalid batch progress: missing results');
+  if (typeof value.jobId !== 'string' || value.jobId.length === 0) {
+    throw new Error('Invalid batch progress: jobId must be a non-empty string');
   }
 
-  const results = candidate.results as VerificationCheckResult[];
-  const completed =
-    typeof candidate.completed === 'number' ? candidate.completed : results.length;
+  if (
+    typeof value.total !== 'number' ||
+    !Number.isInteger(value.total) ||
+    value.total < 0
+  ) {
+    throw new Error('Invalid batch progress: total must be a non-negative integer');
+  }
+
+  if (!Array.isArray(value.results)) {
+    throw new Error('Invalid batch progress: results must be an array');
+  }
+
+  const results = value.results as VerificationCheckResult[];
+
+  if (results.length > value.total) {
+    throw new Error(
+      `Invalid batch progress: results (${results.length}) exceed total (${value.total})`,
+    );
+  }
+
+  if (
+    typeof value.completed !== 'number' ||
+    !Number.isInteger(value.completed) ||
+    value.completed < 0 ||
+    value.completed > value.total
+  ) {
+    throw new Error(
+      'Invalid batch progress: completed must be an integer between 0 and total',
+    );
+  }
+
+  if (typeof value.done !== 'boolean') {
+    throw new Error('Invalid batch progress: done must be a boolean');
+  }
+
+  if (typeof value.updatedAt !== 'string' || value.updatedAt.length === 0) {
+    throw new Error('Invalid batch progress: updatedAt must be a non-empty string');
+  }
 
   return {
-    jobId: candidate.jobId,
-    total: candidate.total,
-    completed,
+    jobId: value.jobId,
+    total: value.total,
+    completed: value.completed,
     results,
-    done: candidate.done === true || completed >= candidate.total,
-    updatedAt:
-      typeof candidate.updatedAt === 'string'
-        ? candidate.updatedAt
-        : new Date().toISOString(),
+    done: value.done,
+    updatedAt: value.updatedAt,
   };
 }
 
+/**
+ * Convert a progress snapshot into a wire event for SSE clients.
+ */
 export function toBatchProgressEvent(
   progress: BatchVerificationProgress,
 ): BatchVerificationProgressEvent {
+  const errors = progress.results.filter((r) => r.status === 'error').length;
   return {
-    type: "progress",
+    type: 'progress',
     jobId: progress.jobId,
     processed: progress.completed,
     total: progress.total,
-    errors: progress.results.filter((result) => result.status === 'error').length,
+    errors,
     done: progress.done,
     updatedAt: progress.updatedAt,
   };
 }
 
-export function parseJobProgressEvent(raw: unknown): BatchVerificationProgressEvent | null {
-  if (typeof raw !== 'object' || raw === null) return null;
-
-  const candidate = raw as Partial<BatchVerificationProgressEvent>;
-  const isCount = (value: unknown): value is number =>
-    typeof value === 'number' && Number.isFinite(value) && value >= 0;
-
-  if (
-    candidate.type !== 'progress' ||
-    typeof candidate.jobId !== 'string' ||
-    typeof candidate.updatedAt !== 'string' ||
-    !isCount(candidate.processed) ||
-    !isCount(candidate.total) ||
-    !isCount(candidate.errors) ||
-    typeof candidate.done !== 'boolean'
-  ) {
-    return null;
-  }
-
-  return {
-    type: 'progress',
-    jobId: candidate.jobId,
-    processed: candidate.processed,
-    total: candidate.total,
-    errors: candidate.errors,
-    done: candidate.done,
-    updatedAt: candidate.updatedAt,
-  };
-}
-
-function nextProgressTimestamp(previous: string): string {
-  const previousMs = Date.parse(previous);
-  return new Date(
-    Math.max(Date.now(), Number.isFinite(previousMs) ? previousMs + 1 : 0),
-  ).toISOString();
-}
-
+/**
+ * Create an emitter that records progress and forwards events to a listener.
+ */
 export function createBatchProgressEmitter(
   jobId: string,
   total: number,
-  onSnapshot: (event: BatchVerificationProgressEvent) => void | Promise<void>,
+  onProgress: (event: BatchVerificationProgressEvent) => void | Promise<void>,
 ): BatchProgressEmitter {
   let snapshot = createBatchProgress(jobId, total);
-  let pending: Promise<void> = Promise.resolve();
+  const pending: Array<Promise<void>> = [];
 
-  const emit = (next: BatchVerificationProgress) => {
-    const stamped: BatchVerificationProgress = {
-      ...next,
-      // Strictly after the previous emitted snapshot so clients can order them.
-      updatedAt: nextProgressTimestamp(snapshot.updatedAt),
-    };
-    snapshot = stamped;
-    pending = pending.then(() => onSnapshot(toBatchProgressEvent(stamped)));
+  const emit = () => {
+    const event = toBatchProgressEvent(snapshot);
+    const result = onProgress(event);
+    if (result && typeof (result as Promise<void>).then === 'function') {
+      pending.push(result as Promise<void>);
+    }
   };
 
   return {
@@ -399,66 +394,16 @@ export function createBatchProgressEmitter(
       return snapshot;
     },
     record(result: VerificationCheckResult) {
-      emit(recordBatchProgress(snapshot, result));
+      snapshot = recordBatchProgress(snapshot, result);
+      emit();
     },
     finish() {
-      // record() already emits the completed snapshot when the last result
-      // lands; only finalize when that has not happened (e.g. empty batch).
-      if (!snapshot.done) emit(finalizeBatchProgress(snapshot));
+      snapshot = finalizeBatchProgress(snapshot);
+      emit();
     },
     async flush() {
-      await pending;
+      await Promise.all(pending);
+      pending.length = 0;
     },
   };
-}
-
-// ---------------------------------------------------------------------------
-// Restored from 419cd89 (dropped in a later merge; still used).
-// ---------------------------------------------------------------------------
-
-/**
- * Calculate summary statistics for batch verification results.
- */
-export function calculateVerificationSummary(results: VerificationCheckResult[]) {
-  const total = results.length;
-  const ready = results.filter((r) => r.status === 'ready').length;
-  const lowReserve = results.filter((r) => r.status === 'low_reserve').length;
-  const notReady = results.filter((r) => r.status === 'not_ready').length;
-  const errors = results.filter((r) => r.status === 'error').length;
-
-  return {
-    total,
-    ready,
-    lowReserve,
-    notReady,
-    errors,
-    readyPercentage: total > 0 ? Math.round((ready / total) * 100) : 0,
-    succeededPercentage: total > 0 ? Math.round(((total - errors) / total) * 100) : 0,
-  };
-}
-
-/**
- * Filter verification results by status.
- */
-export function filterByStatus(
-  results: VerificationCheckResult[],
-  status: VerificationCheckResult['status'],
-): VerificationCheckResult[] {
-  return results.filter((r) => r.status === status);
-}
-
-/**
- * Sort verification results by readiness.
- */
-export function sortByReadiness(
-  results: VerificationCheckResult[],
-): VerificationCheckResult[] {
-  const order: Record<VerificationCheckResult['status'], number> = {
-    ready: 0,
-    low_reserve: 1,
-    not_ready: 2,
-    error: 3,
-  };
-
-  return [...results].sort((a, b) => order[a.status] - order[b.status]);
 }

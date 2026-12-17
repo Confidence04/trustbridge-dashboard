@@ -49,6 +49,13 @@ and restore with test users (including CSRF and auth setup) lives in
 Keep that outline in sync with the ban route reason codes and inputs whenever the
 ban route changes.
 
+## Listing registration conflicts
+
+`GET /api/maintainer/conflicts` is read-only (no mutating methods, so no CSRF
+check). No session returns `401`, a non-maintainer `403`. Results are always
+scoped to the caller's `maintainerOrgId`; a maintainer session without one is
+scoped to `default`, never to every org. Tests: `npx vitest run tests/api/maintainer-conflicts.test.ts`.
+
 ## 2a. Maintenance Banners (Planned Downtime Windows)
 
 Maintainers can schedule dashboard maintenance banners so wave contributors get

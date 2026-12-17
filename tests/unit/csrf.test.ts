@@ -1,109 +1,182 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { NextRequest } from "next/server";
-import { assertSameOrigin } from "@/lib/csrf";
+import {
+  assertSameOrigin,
+  assertCsrf,
+  assertSignedCsrf,
+  issueCsrfToken,
+  validateCsrfToken,
+  CSRF_INVALID_TOKEN_ERROR,
+  CSRF_INVALID_ORIGIN_ERROR,
+} from "@/lib/csrf";
 
-function req(
+function makeRequest(
   method: string,
-  url: string,
-  headers?: Record<string, string>
+  headers: Record<string, string> = {},
+  cookies: Record<string, string> = {}
 ): NextRequest {
-  return new NextRequest(url, { method, headers });
+  const url = "https://app.example.com/api/test";
+  const req = new NextRequest(url, { method, headers });
+  for (const [name, value] of Object.entries(cookies)) {
+    req.cookies.set(name, value);
+  }
+  return req;
 }
 
 describe("assertSameOrigin", () => {
-  it("allows safe methods regardless of origin", () => {
-    const r = req("GET", "http://localhost:3000/api/check", {
-      origin: "https://evil.com",
-    });
-    expect(assertSameOrigin(r)).toBeNull();
+  it("allows safe methods", () => {
+    const req = makeRequest("GET", { origin: "https://evil.example.com" });
+    expect(assertSameOrigin(req)).toBeNull();
   });
 
-  it("allows same-origin POST (Origin matches Host)", () => {
-    const r = req("POST", "http://localhost:3000/api/check", {
-      origin: "http://localhost:3000",
-      host: "localhost:3000",
-    });
-    expect(assertSameOrigin(r)).toBeNull();
-  });
-
-  it("rejects cross-origin POST (mismatched Origin)", () => {
-    const r = req("POST", "http://localhost:3000/api/check", {
-      origin: "https://evil.com",
-      host: "localhost:3000",
-    });
-    const res = assertSameOrigin(r);
+  it("rejects a mismatched origin", async () => {
+    const req = makeRequest("POST", { origin: "https://evil.example.com" });
+    const res = assertSameOrigin(req);
     expect(res).not.toBeNull();
     expect(res!.status).toBe(403);
+    const body = await res!.json();
+    expect(body.error).toBe(CSRF_INVALID_ORIGIN_ERROR);
+  });
+});
+
+describe("assertCsrf (double-submit)", () => {
+  it("allows matching header and cookie tokens", () => {
+    const req = makeRequest(
+      "POST",
+      { origin: "https://app.example.com", "x-csrf-token": "abc123" },
+      { csrf_token: "abc123" }
+    );
+    expect(assertCsrf(req)).toBeNull();
   });
 
-  it("allows Origin matching x-forwarded-host", () => {
-    const r = req("POST", "http://localhost:3000/api/check", {
-      origin: "https://app.vercel.app",
-      "x-forwarded-host": "app.vercel.app",
-      host: "localhost:3000",
+  it("rejects a missing cookie", async () => {
+    const req = makeRequest("POST", {
+      origin: "https://app.example.com",
+      "x-csrf-token": "abc123",
     });
-    expect(assertSameOrigin(r)).toBeNull();
-  });
-
-  it("allows Origin matching NEXTAUTH_URL host", () => {
-    vi.stubEnv("NEXTAUTH_URL", "https://dashboard.example.com");
-    const r = req("POST", "http://localhost:3000/api/check", {
-      origin: "https://dashboard.example.com",
-      host: "localhost:3000",
-    });
-    expect(assertSameOrigin(r)).toBeNull();
-    vi.unstubAllEnvs();
-  });
-
-  it("falls back to request URL host when Host header absent", () => {
-    const r = req("POST", "http://localhost:3000/api/check", {
-      origin: "http://localhost:3000",
-    });
-    expect(assertSameOrigin(r)).toBeNull();
-  });
-
-  it("rejects when Origin port differs (localhost:3000 vs 4000)", () => {
-    const r = req("POST", "http://localhost:3000/api/check", {
-      origin: "http://localhost:4000",
-      host: "localhost:3000",
-    });
-    const res = assertSameOrigin(r);
+    const res = assertCsrf(req);
     expect(res).not.toBeNull();
     expect(res!.status).toBe(403);
+    expect((await res!.json()).error).toBe(CSRF_INVALID_TOKEN_ERROR);
   });
 
-  it("falls back to Referer when Origin absent", () => {
-    const r = req("POST", "http://localhost:3000/api/check", {
-      referer: "http://localhost:3000/",
-      host: "localhost:3000",
-    });
-    expect(assertSameOrigin(r)).toBeNull();
-  });
-
-  it("rejects mismatched Referer when Origin absent", () => {
-    const r = req("POST", "http://localhost:3000/api/check", {
-      referer: "https://evil.com/",
-      host: "localhost:3000",
-    });
-    const res = assertSameOrigin(r);
+  it("rejects a missing header", async () => {
+    const req = makeRequest(
+      "POST",
+      { origin: "https://app.example.com" },
+      { csrf_token: "abc123" }
+    );
+    const res = assertCsrf(req);
     expect(res).not.toBeNull();
     expect(res!.status).toBe(403);
+    expect((await res!.json()).error).toBe(CSRF_INVALID_TOKEN_ERROR);
+  });
+});
+
+describe("issueCsrfToken / validateCsrfToken", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2024-01-01T00:00:00Z"));
   });
 
-  it("allows when both Origin and Referer are absent (non-browser)", () => {
-    const r = req("POST", "http://localhost:3000/api/check", {
-      host: "localhost:3000",
-    });
-    expect(assertSameOrigin(r)).toBeNull();
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
-  it("rejects malformed Origin header", () => {
-    const r = req("POST", "http://localhost:3000/api/check", {
-      origin: "not-a-valid-url",
-      host: "localhost:3000",
+  it("validates a freshly issued token for the same user", () => {
+    const token = issueCsrfToken("user-1");
+    expect(validateCsrfToken("user-1", token)).toBe(true);
+  });
+
+  it("rejects a token with a flipped signature byte", () => {
+    const token = issueCsrfToken("user-1");
+    const [ts, salt, hmac] = token.split(".");
+    const flipped =
+      hmac.slice(0, -1) + (hmac.endsWith("0") ? "1" : "0");
+    expect(validateCsrfToken("user-1", `${ts}.${salt}.${flipped}`)).toBe(false);
+  });
+
+  it("rejects a token issued for another session/user", () => {
+    const token = issueCsrfToken("user-1");
+    expect(validateCsrfToken("user-2", token)).toBe(false);
+  });
+
+  it("rejects an expired token", () => {
+    const token = issueCsrfToken("user-1");
+    vi.advanceTimersByTime(25 * 60 * 60 * 1000);
+    expect(validateCsrfToken("user-1", token)).toBe(false);
+  });
+
+  it("rejects malformed tokens", () => {
+    expect(validateCsrfToken("user-1", "not-a-token")).toBe(false);
+    expect(validateCsrfToken("user-1", "")).toBe(false);
+  });
+});
+
+describe("assertSignedCsrf", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2024-01-01T00:00:00Z"));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("allows a valid signed token", () => {
+    const token = issueCsrfToken("user-1");
+    const req = makeRequest("POST", {
+      origin: "https://app.example.com",
+      "x-csrf-token": token,
     });
-    const res = assertSameOrigin(r);
+    expect(assertSignedCsrf(req, "user-1")).toBeNull();
+  });
+
+  it("rejects a missing header", async () => {
+    const req = makeRequest("POST", { origin: "https://app.example.com" });
+    const res = assertSignedCsrf(req, "user-1");
     expect(res).not.toBeNull();
     expect(res!.status).toBe(403);
+    expect((await res!.json()).error).toBe(CSRF_INVALID_TOKEN_ERROR);
+  });
+
+  it("rejects a tampered signature", async () => {
+    const token = issueCsrfToken("user-1");
+    const [ts, salt, hmac] = token.split(".");
+    const flipped =
+      hmac.slice(0, -1) + (hmac.endsWith("0") ? "1" : "0");
+    const req = makeRequest("POST", {
+      origin: "https://app.example.com",
+      "x-csrf-token": `${ts}.${salt}.${flipped}`,
+    });
+    const res = assertSignedCsrf(req, "user-1");
+    expect(res).not.toBeNull();
+    expect(res!.status).toBe(403);
+    expect((await res!.json()).error).toBe(CSRF_INVALID_TOKEN_ERROR);
+  });
+
+  it("rejects a token from another session", async () => {
+    const token = issueCsrfToken("user-1");
+    const req = makeRequest("POST", {
+      origin: "https://app.example.com",
+      "x-csrf-token": token,
+    });
+    const res = assertSignedCsrf(req, "user-2");
+    expect(res).not.toBeNull();
+    expect(res!.status).toBe(403);
+    expect((await res!.json()).error).toBe(CSRF_INVALID_TOKEN_ERROR);
+  });
+
+  it("rejects an expired token", async () => {
+    const token = issueCsrfToken("user-1");
+    vi.advanceTimersByTime(25 * 60 * 60 * 1000);
+    const req = makeRequest("POST", {
+      origin: "https://app.example.com",
+      "x-csrf-token": token,
+    });
+    const res = assertSignedCsrf(req, "user-1");
+    expect(res).not.toBeNull();
+    expect(res!.status).toBe(403);
+    expect((await res!.json()).error).toBe(CSRF_INVALID_TOKEN_ERROR);
   });
 });

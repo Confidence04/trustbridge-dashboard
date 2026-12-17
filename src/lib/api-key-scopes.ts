@@ -42,12 +42,24 @@ export const EXPORT_ROUTE_SCOPE_MATRIX: Record<
     "/api/contributors/export": {
         GET: "export:read",
     },
+    "/api/contributors/export/csv": {
+        GET: "export:read",
+    },
+    "/api/contributors/export/json": {
+        GET: "export:read",
+    },
     "/api/contributors/export/restore": {
         POST: "cron:trigger",
     },
     "/api/contributors/export/ban": {
         POST: "cron:trigger",
         DELETE: "cron:trigger",
+    },
+    "/api/register/export": {
+        GET: "export:read",
+    },
+    "/api/treasury/export": {
+        GET: "export:read",
     },
 };
 

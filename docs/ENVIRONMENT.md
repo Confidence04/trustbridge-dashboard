@@ -66,6 +66,29 @@ postgresql://USER:PASSWORD@HOST:PORT/DATABASE?sslmode=require
 
 Providers: local Postgres, Neon, Supabase, Vercel Postgres, Railway, etc.
 
+#### Connection pool parameters
+
+Pool settings are passed as query parameters on `DATABASE_URL` and validated at
+startup by `parseDatabasePoolConfig` in [`src/lib/env-validation.ts`](../src/lib/env-validation.ts).
+An invalid value fails `validateEnv()` with
+`DATABASE_URL contains invalid connection pool parameters`.
+
+| Parameter | Unit | Allowed range | Default when omitted |
+| --- | --- | --- | --- |
+| `connection_limit` | connections | integer 1–100 | Prisma default (`num_cpus * 2 + 1`) |
+| `pool_timeout` | seconds | integer 0–300 (`0` = wait forever) | Prisma default (10) |
+| `idle_in_transaction_session_timeout` | milliseconds | integer 0–86400000 (24h) | server setting |
+| `pgbouncer` | boolean | `true` / `1` enable, anything else disables | disabled |
+| `schema` | string | any | `public` |
+
+Values must be plain base-10 integers: `5.5`, `10abc`, `1e3`, empty strings and
+negative numbers are rejected rather than truncated. Keep
+`connection_limit × instances` below the database's `max_connections`.
+
+```
+postgresql://USER:PASSWORD@HOST:6432/DATABASE?pgbouncer=true&connection_limit=5&pool_timeout=10
+```
+
 ### `TOKEN_ENCRYPTION_KEY`
 
 Base64-encoded 32-byte key used to encrypt GitHub access tokens at rest (AES-256-GCM) before they are written to `User.accessToken`. See [`src/lib/token-crypto.ts`](../src/lib/token-crypto.ts).
