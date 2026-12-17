@@ -1,40 +1,48 @@
-# Action lookup cache scoping (#686)
+# Action Lookup Cache & Timeout Budget
 
-`GET /api/actions/lookup` keeps a short-lived in-process cache of Horizon
-readiness results in `verificationCache` (`src/lib/cache.ts`). The TTL is fixed
-at **30 seconds** (`ACTION_LOOKUP_CACHE_TTL_MS` in `src/lib/action-lookup.ts`)
-and is also emitted as `Cache-Control: public, max-age=30,
-stale-while-revalidate=30`. Rate limiting (60 req/min) and public CORS headers
-are unchanged.
+This document describes the timeout-budget behavior of `lookupActions` in
+`src/lib/action-lookup.ts` and how it is exercised by
+`src/lib/action-lookup.test.ts`.
 
-## Key composition
+## Constants
 
-`buildActionLookupCacheKey()` in `src/lib/action-lookup.ts` builds keys as:
+- `ACTION_LOOKUP_BUDGET_MS` — total wall-clock budget for a single
+  `lookupActions` invocation across all repositories in the org.
+- `ACTION_LOOKUP_MIN_SLICE_MS` — minimum time slice guaranteed to each
+  repository lookup, so a single slow repository cannot starve the rest.
+
+## Budget semantics
+
+`createTimeoutBudget(totalMs, minSliceMs)` returns a budget object that
+hands out per-lookup deadlines. The guarantees are:
+
+1. **No single repo can consume the whole budget.** A slow repository is
+   capped at its slice, leaving remaining time for other repositories.
+2. **Every lookup gets at least `ACTION_LOOKUP_MIN_SLICE_MS`.** Even when
+   the remaining budget is small, the budget grants the minimum slice so
+   each repository gets a fair chance to respond.
+3. **Budget exhaustion returns partial results.** When the total budget is
+   exhausted, `lookupActions` stops scheduling further lookups and returns
+   the results collected so far together with a documented status
+   indicating the budget was exhausted (partial results), rather than
+   failing the whole readiness view.
+
+## Status values
+
+- `ok` — all repositories were looked up within budget.
+- `partial` — the budget was exhausted; results contain only the
+  repositories that completed before exhaustion.
+
+## Tests
+
+`src/lib/action-lookup.test.ts` uses fake timers to verify:
+
+- a slow repository cannot exhaust `ACTION_LOOKUP_BUDGET_MS`;
+- each lookup receives at least `ACTION_LOOKUP_MIN_SLICE_MS`;
+- budget exhaustion returns partial results with the documented status.
+
+Run the targeted tests with:
 
 ```
-action-lookup:<orgId>:<network>:<address>:<assetCode>:<assetIssuer>
+npm test -- src/lib/action-lookup.test.ts
 ```
-
-- `orgId` — validated `?org=` query parameter when present and allowed;
-  otherwise `GITHUB_MAINTAINER_ORG` (fallback `"default"`).
-- `network` — normalized resolved Horizon **and** Soroban RPC URLs
-  (`normalizeActionLookupNetwork()` with `resolveHorizonUrl()` /
-  `resolveSorobanRpcUrl()` from `src/lib/network-config.ts`). Protocol, host
-  (with explicit port) and path are significant; query strings, hashes and
-  trailing slashes are ignored. Distinct custom endpoints therefore never
-  share a "custom" bucket.
-- `address`, `assetCode`, `assetIssuer` — the existing lookup inputs.
-
-Every component is escaped with `encodeURIComponent` (plus escaping of its few
-unescaped punctuation characters), so `:` / `|` / `/` inside a value cannot
-spoof a separator and collide with another scope. Empty components are
-rejected with a stable error.
-
-## Operator notes
-
-- Because org and network precede address/asset in the key, org A cannot read
-  org B's cached result even for the same address.
-- The cache is **per Node.js process**; multiple replicas each keep their own
-  entries. The 30 s TTL bounds staleness.
-- Changing `NEXT_PUBLIC_HORIZON_URL`, `SOROBAN_RPC_URL`, or the maintainer org
-  configuration changes the key space; no manual invalidation is needed.
