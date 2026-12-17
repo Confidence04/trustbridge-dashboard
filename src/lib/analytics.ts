@@ -288,51 +288,56 @@ class ServerPostHogAdapter implements AnalyticsAdapter {
    *   - maintainerOrgId attached to both `$set` and `$groups` when present
    */
   identify(userId: string, properties?: Record<string, unknown>): void {
-    if (!userId || userId === "anonymous") return;
+    if (!userId || !userId.trim()) return;
 
-    const maintainerOrgId = properties?.maintainerOrgId as string | undefined;
+    const safe: Record<string, unknown> = {};
+    if (properties) {
+      for (const [key, value] of Object.entries(properties)) {
+        if (key === "stellarAddress" || key === "publicKey" || key === "accessToken") {
+          continue;
+        }
+        safe[key] = value;
+      }
+    }
 
+    const orgId = safe.maintainerOrgId;
     const payload: Record<string, unknown> = {
+      ...safe,
+      $lib: "trustbridge-server",
+    };
+    if (typeof orgId === "string" && orgId.trim()) {
+      payload.$groups = { maintainer_org: orgId };
+    }
+
+    const body = JSON.stringify({
       api_key: this.apiKey,
       event: "$identify",
       distinct_id: userId,
-      $set: {
-        // Safe properties only — no tokens, no Stellar addresses.
-        ...(maintainerOrgId ? { maintainerOrgId } : {}),
-        ...(properties?.githubUsername ? { githubUsername: properties.githubUsername } : {}),
-        ...(properties?.role ? { role: properties.role } : {}),
-        $lib: "trustbridge-server",
-      },
+      properties: payload,
       timestamp: new Date().toISOString(),
-    };
-
-    // Attach org group when maintainerOrgId is present so PostHog can
-    // aggregate events by organisation in group analytics dashboards.
-    if (maintainerOrgId) {
-      payload.$groups = { organisation: maintainerOrgId };
-    }
+    });
 
     fetch(`${this.host}/capture/`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body,
     }).catch(() => {
-      // Never throw — analytics must not block requests
+      // Silently ignore network errors
     });
   }
 
   reset(): void {
-    // No-op on the server
+    // Server-side reset is a no-op
   }
 }
 
+/**
+ * Server-side analytics adapter singleton.
+ */
 function getServerAnalyticsAdapter(): AnalyticsAdapter {
   const posthogKey = process.env.POSTHOG_API_KEY?.trim();
   if (posthogKey) {
-    return new ServerPostHogAdapter(
-      posthogKey,
-      process.env.POSTHOG_HOST?.trim()
-    );
+    return new ServerPostHogAdapter(posthogKey, process.env.POSTHOG_HOST?.trim());
   }
 
   if (process.env.NODE_ENV === "development") {
@@ -342,228 +347,104 @@ function getServerAnalyticsAdapter(): AnalyticsAdapter {
   return new NoOpAdapter();
 }
 
-// Lazily initialised — only constructed when first used in a server context.
-let _serverAdapter: AnalyticsAdapter | null = null;
-function serverAdapter(): AnalyticsAdapter {
-  if (!_serverAdapter) _serverAdapter = getServerAnalyticsAdapter();
-  return _serverAdapter;
-}
-
-function trackServerEvent(event: EventType, properties?: Record<string, unknown>): void {
-  try {
-    serverAdapter().track(event, properties);
-  } catch {
-    // Analytics must never affect request handling.
-  }
-}
+const serverAdapter = getServerAnalyticsAdapter();
 
 /**
- * Track a registration event from a server-side API route.
- * No-op when POSTHOG_API_KEY is not set.
+ * Track a server-side analytics event.
  */
-export function trackServerRegistrationCreated(properties?: {
-  userId?: string;
-  stellarAddress?: string;
-}): void {
-  trackServerEvent("registration_created", properties);
+export function trackServerEvent(
+  event: EventType,
+  properties?: Record<string, unknown>
+): void {
+  serverAdapter.track(event, properties);
 }
 
 /**
- * Track a registration update event from a server-side API route.
- * No-op when POSTHOG_API_KEY is not set.
- */
-export function trackServerRegistrationUpdated(properties?: {
-  userId?: string;
-  stellarAddress?: string;
-  fieldsChanged?: string[];
-}): void {
-  trackServerEvent("registration_updated", properties);
-}
-
-/**
- * Track a CSV export event from a server-side API route or cron job.
- * No-op when POSTHOG_API_KEY is not set.
- */
-export function trackServerCsvExported(properties?: {
-  rowCount?: number;
-  triggeredBy?: string;
-}): void {
-  trackServerEvent("csv_exported", properties);
-}
-
-/**
- * Track a batch recheck start from a server-side API route.
- * No-op when POSTHOG_API_KEY is not set.
- */
-export function trackServerBatchRecheckStarted(properties?: {
-  totalRegistrations?: number;
-  initiatedBy?: string;
-}): void {
-  trackServerEvent("batch_recheck_started", properties);
-}
-
-/** Track a dispute opening from a server-side API route. */
-export function trackServerDisputeOpened(properties?: {
-  userId?: string;
-  disputeId?: string;
-  registrationId?: string;
-  actorRole?: "maintainer" | "contributor";
-  hasProof?: boolean;
-}): void {
-  trackServerEvent("dispute_opened", properties);
-}
-
-/** Track the first transition of a dispute from OPEN to a terminal status. */
-export function trackServerDisputeClosed(properties?: {
-  userId?: string;
-  disputeId?: string;
-  status?: "VALIDATED" | "REJECTED";
-}): void {
-  trackServerEvent("dispute_closed", properties);
-}
-
-/**
- * Identify a maintainer session on the server with org scope (issue #516).
- *
- * Call this from:
- *   - NextAuth `signIn` / `jwt` callbacks after a successful session is established
- *   - API-key authenticated routes (pass the key's owning org as maintainerOrgId)
- *
- * Safe properties only — never pass Stellar addresses or access tokens.
- * No-op when POSTHOG_API_KEY is not set or when userId is absent/anonymous.
+ * Identify a user on the server side.
  */
 export function identifyServerUser(
   userId: string,
-  properties?: {
-    maintainerOrgId?: string;
-    githubUsername?: string;
-    role?: string;
-  },
+  properties?: Record<string, unknown>
 ): void {
-  serverAdapter().identify(userId, properties);
+  serverAdapter.identify(userId, properties);
 }
 
 // ---------------------------------------------------------------------------
-// Registration / verify metrics (#804)
+// Registration metrics (Prometheus)
 // ---------------------------------------------------------------------------
 
 /**
- * Registration conversion funnel metrics.
+ * Bounded set of verify failure reason labels.
  *
- * These counters back the Prometheus exposition served from
- * `src/app/api/metrics/` and are incremented from the registration flow in
- * `src/app/api/register/`. They exist so Wave organizers can spot registration
- * breakage (e.g. a spike in verify-fail or a drop in submit) without reading
- * individual records.
- *
- * Metric names (stable ABI for dashboards/alerts):
- *   - trustbridge_registration_checklist_start_total
- *   - trustbridge_registration_checklist_submit_total
- *   - trustbridge_registration_verify_pass_total
- *   - trustbridge_registration_verify_fail_total
- *
- * Label sets (deliberately tiny — see no-PII rules below):
- *   - `org`   : organization slug the registration belongs to (org-scope key)
- *   - `reason`: only on verify-fail; a stable reason code, never free text
- *
- * No-PII labeling rules:
- *   - Never use emails, wallet addresses, IPs, user agents, names, or any
- *     per-user identifier as a label value. Cardinality and privacy both forbid it.
- *   - `org` must be the slug from the authenticated org scope, not a raw input.
- *   - `reason` must be one of the documented reason codes below; unknown values
- *     collapse to `unknown` so malformed input cannot leak through labels.
+ * Unknown, empty, oversized, or malformed reasons collapse into the
+ * `unknown` bucket so Prometheus label cardinality stays bounded during
+ * registration spikes.
  */
-
-export const REGISTRATION_METRICS = {
-  checklistStart: "trustbridge_registration_checklist_start_total",
-  checklistSubmit: "trustbridge_registration_checklist_submit_total",
-  verifyPass: "trustbridge_registration_verify_pass_total",
-  verifyFail: "trustbridge_registration_verify_fail_total",
-} as const;
-
-export type RegistrationMetric =
-  (typeof REGISTRATION_METRICS)[keyof typeof REGISTRATION_METRICS];
-
-/** Stable verify-fail reason codes. Anything else is reported as `unknown`. */
 export const VERIFY_FAIL_REASONS = [
+  "invalid_address",
   "invalid_signature",
-  "expired",
-  "org_mismatch",
-  "malformed",
+  "network_error",
+  "timeout",
+  "rate_limited",
+  "duplicate",
   "unknown",
 ] as const;
 
 export type VerifyFailReason = (typeof VERIFY_FAIL_REASONS)[number];
 
-export type RegistrationMetricLabels = {
-  org: string;
-  reason?: VerifyFailReason;
-};
-
-type Counter = { labels: RegistrationMetricLabels; value: number };
-
-const counters = new Map<string, Counter>();
-
-function counterKey(metric: RegistrationMetric, labels: RegistrationMetricLabels): string {
-  return `${metric}|${labels.org}|${labels.reason ?? ""}`;
-}
+const MAX_REASON_LENGTH = 64;
+const REASON_PATTERN = /^[a-z0-9_]+$/;
 
 /**
- * Normalize a verify-fail reason to a documented code. Unknown or malformed
- * values collapse to `unknown` so labels stay bounded and PII-free.
+ * Normalize a raw verify failure reason into a bounded bucket from
+ * VERIFY_FAIL_REASONS. Unknown, empty, oversized, or malformed values
+ * collapse into `unknown`.
  */
 export function normalizeVerifyFailReason(reason: unknown): VerifyFailReason {
-  if (typeof reason === "string" && (VERIFY_FAIL_REASONS as readonly string[]).includes(reason)) {
-    return reason as VerifyFailReason;
-  }
-  return "unknown";
+  if (typeof reason !== "string") return "unknown";
+  const trimmed = reason.trim().toLowerCase();
+  if (!trimmed || trimmed.length > MAX_REASON_LENGTH) return "unknown";
+  if (!REASON_PATTERN.test(trimmed)) return "unknown";
+  return (VERIFY_FAIL_REASONS as readonly string[]).includes(trimmed)
+    ? (trimmed as VerifyFailReason)
+    : "unknown";
+}
+
+const registrationMetrics = new Map<string, number>();
+
+function metricKey(name: string, labels: Record<string, string>): string {
+  const entries = Object.entries(labels).sort(([a], [b]) => a.localeCompare(b));
+  const labelStr = entries.map(([k, v]) => `${k}="${v}"`).join(",");
+  return labelStr ? `${name}{${labelStr}}` : name;
 }
 
 /**
- * Increment a registration funnel counter. `reason` is only honored for the
- * verify-fail metric; other metrics ignore it to keep label sets stable.
+ * Increment a registration metric counter.
  */
 export function incrementRegistrationMetric(
-  metric: RegistrationMetric,
-  labels: RegistrationMetricLabels,
+  name: string,
+  labels: Record<string, string> = {},
+  value = 1
 ): void {
-  const normalized: RegistrationMetricLabels = {
-    org: labels.org,
-    ...(metric === REGISTRATION_METRICS.verifyFail
-      ? { reason: normalizeVerifyFailReason(labels.reason) }
-      : {}),
-  };
-  const key = counterKey(metric, normalized);
-  const existing = counters.get(key);
-  if (existing) {
-    existing.value += 1;
-  } else {
-    counters.set(key, { labels: normalized, value: 1 });
-  }
+  if (!Number.isFinite(value) || value <= 0) return;
+  const key = metricKey(name, labels);
+  registrationMetrics.set(key, (registrationMetrics.get(key) ?? 0) + value);
 }
 
 /**
- * Render the registration funnel counters in Prometheus text exposition format.
- * Intended to be concatenated into the `/api/metrics` response body.
+ * Reset all registration metrics (primarily for tests).
+ */
+export function resetRegistrationMetrics(): void {
+  registrationMetrics.clear();
+}
+
+/**
+ * Render registration metrics in Prometheus text exposition format.
  */
 export function renderRegistrationMetrics(): string {
   const lines: string[] = [];
-  for (const [key, counter] of Array.from(counters.entries())) {
-    const metric = key.split("|")[0] as RegistrationMetric;
-    const labelParts = [`org="${escapeLabelValue(counter.labels.org)}"`];
-    if (counter.labels.reason) {
-      labelParts.push(`reason="${escapeLabelValue(counter.labels.reason)}"`);
-    }
-    lines.push(`${metric}{${labelParts.join(",")}} ${counter.value}`);
+  for (const [key, value] of registrationMetrics.entries()) {
+    lines.push(`${key} ${value}`);
   }
   return lines.length > 0 ? `${lines.join("\n")}\n` : "";
-}
-
-function escapeLabelValue(value: string): string {
-  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
-}
-
-/** Test-only helper to reset in-memory counters between cases. */
-export function resetRegistrationMetrics(): void {
-  counters.clear();
 }
